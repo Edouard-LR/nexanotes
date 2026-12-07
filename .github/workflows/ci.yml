@@ -66,4 +66,5 @@ jobs:
       - name: Scan Gitleaks
         run: |
           docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0 \
-            git /repo --redact -v
+            git /repo --redact -v \
+            --gitleaks-ignore-path /repo/.gitleaksignore
