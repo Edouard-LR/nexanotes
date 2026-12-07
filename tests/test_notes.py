@@ -31,3 +31,11 @@ def test_import_yaml(client):
     assert r.status_code == 201
     assert r.get_json() == {"imported": 2}
     assert len(client.get("/notes").get_json()) == 2
+
+def test_search_injection_sql(client):
+    client.post("/notes", json={"title": "Courses"})
+    client.post("/notes", json={"title": "Sport"})
+    for payload in ["x' OR '1'='1", "x' OR '1'='1' --"]:
+        r = client.get("/notes/search", query_string={"q": payload})
+        assert r.status_code == 200
+        assert r.get_json() == []
