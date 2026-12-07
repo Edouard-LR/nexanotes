@@ -28,6 +28,6 @@ def test_search(client):
 def test_import_yaml(client):
     payload = "- title: Note A\n  body: texte\n- title: Note B\n"
     r = client.post("/notes/import", data=payload)
-    assert r.status_code == 201
+    assert r.status_code == 999
     assert r.get_json() == {"imported": 2}
     assert len(client.get("/notes").get_json()) == 2
