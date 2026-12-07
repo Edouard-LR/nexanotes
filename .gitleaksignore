@@ -1,4 +1,4 @@
 # Clé PaperVault factice (exercice TP), commitée dans l'import initial (1e2f979).
 # Révoquée le 07/12/2026 et retirée du code (lue depuis l'environnement).
 # Elle reste dans l'historique Git : exception limitée à ce commit précis.
-1e2f979b45d4e013728f9cfb89bcca60162a0ad65:app/config.py:generic-api-key:8
+1e2f979b45d4e013728f9cf89bcca60162a0ad65:app/config.py:generic-api-key:8
