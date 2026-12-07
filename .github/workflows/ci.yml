@@ -1,25 +1,20 @@
 name: CI
 
-# Déclencheurs : push sur main + toute pull request
 on:
   push:
     branches: [main]
   pull_request:
 
-# Moindre privilège : le GITHUB_TOKEN ne peut que lire le code
 permissions:
   contents: read
 
 jobs:
   build-test:
     runs-on: ubuntu-latest
-
     steps:
-      # Récupère le code du dépôt dans le runner
       - name: Checkout
         uses: actions/checkout@v7
 
-      # Installe Python 3.12 et met en cache les paquets pip
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
@@ -32,6 +27,43 @@ jobs:
       - name: Lancer les tests
         run: pytest -q
 
-      # Image taguée avec le SHA du commit : traçabilité exacte
       - name: Construire l'image Docker
         run: docker build -t nexanotes:${{ github.sha }} .
+
+  sast:
+    runs-on: ubuntu-latest
+    # Le job tourne dans l'image officielle Semgrep
+    container: semgrep/semgrep
+    # Droits propres à ce job (ils remplacent ceux du haut du fichier)
+    permissions:
+      contents: read
+      security-events: write   # nécessaire pour publier le SARIF
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Scan Semgrep
+        run: >
+          semgrep scan --config p/python --config rules/
+          --severity ERROR --error
+          --sarif --output semgrep.sarif
+
+      # always() : on publie les résultats même si le scan a échoué
+      - name: Publier le SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep.sarif
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (historique complet)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Scan Gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0 \
+            git /repo --redact -v
