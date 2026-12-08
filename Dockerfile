@@ -10,6 +10,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 FROM python:3.12-slim
 WORKDIR /app
 
+# Correctifs de sécurité Debian publiés après la construction de l'image de base
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 # Utilisateur dédié, non root (UID non nul), et dossier inscriptible pour la base SQLite
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app \
     && mkdir /data && chown 10001 /data
