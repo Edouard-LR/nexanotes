@@ -195,9 +195,152 @@ Avant cette étape, seul `build-test` était obligatoire : le bouton **Merge pul
 ![PR #3 fusionnée](captures/16-pr3-fusionnee.png)
 
 ## Jour 2 · Dépendances, image et IaC
-- Nombre de CVE HIGH/CRITICAL avant / après (trivy fs, trivy image) :
-- Exceptions déclarées (.trivyignore) et justification :
+- Nombre de CVE HIGH/CRITICAL avant / après (trivy fs, trivy image) : `trivy fs` **6 → 0** ; `trivy image` **140 → 0** (128 OS + 12 Python), plus 12 erreurs de configuration → 0. Détail au [TP 3](#tp-3--dépendances-image-et-politique)
+- Exceptions déclarées (.trivyignore) et justification : aucune exception active. Exception CVE-2024-34069 (Werkzeug, débogueur jamais activé en production) rédigée en commentaire, expiration 2027-01-07. Voir [TP 3 · Étape 7](#étape-7--exception-datée)
 - Contrôles Checkov en échec avant / après, suppressions justifiées :
+
+### TP 3 · Dépendances, image et politique
+
+Branche `feat/sca-image`, fusionnée dans `main` une fois les cinq checks obligatoires au vert.
+
+#### Synthèse avant / après
+
+| Scan | Avant | Après |
+|---|---|---|
+| `sca` (`trivy fs`, `requirements.txt`) | **6** (5 HIGH, 1 CRITICAL) | **0** |
+| `image-scan` (`trivy image`) : CVE OS Debian | **128** (126 HIGH, 2 CRITICAL) | **0** |
+| `image-scan` : CVE bibliothèques Python | **12** (11 HIGH, 1 CRITICAL) | **0** |
+| **Total CVE HIGH/CRITICAL de l'image** | **140** (137 HIGH, 3 CRITICAL) | **0** |
+| `image-scan` : erreurs de configuration HIGH/CRITICAL | **12** (Dockerfile : 1, `infra/main.tf` : 8, `k8s/deployment.yaml` : 3) | **0** |
+| Paquets OS dans l'image | 469 | 87 |
+
+Étape intermédiaire : après le passage à `python:3.12-slim`, il restait **7 CVE HIGH** (OpenSSL et zstd), corrigées ensuite par l'application des mises à jour Debian (voir étape 6).
+
+#### Étapes 1 et 2 · Jobs `sca` et `image-scan`
+
+- `sca` : `trivy fs` sur le dépôt, `scanners: vuln`.
+- `image-scan` : `needs: build-test` (on ne scanne pas l'image d'un code dont les tests échouent), construction de l'image puis `trivy image` avec `scanners: vuln,misconfig,secret`. L'image est reconstruite dans ce job, car chaque job tourne sur une machine neuve.
+- Options communes : `severity: CRITICAL,HIGH`, `ignore-unfixed: true` (pas de blocage sans correctif disponible), `exit-code: "1"` (le job échoue au-dessus du seuil : c'est la quality gate).
+
+**Question : pourquoi épingler l'action Trivy par SHA plutôt que par tag ?** Un tag (`@v0.35.0`) est une étiquette déplaçable : quiconque contrôle le dépôt de l'action, y compris un attaquant qui l'aurait compromis, peut la faire pointer vers un autre code, que le pipeline exécuterait sans aucune modification visible dans `ci.yml`. Un SHA de commit désigne un contenu précis et immuable. Le commentaire `# v0.35.0` sert seulement à la lisibilité. Le risque est réel pour une action de sécurité qui s'exécute avec les droits du pipeline : le support de cours cite un avis d'Aqua Security de mars 2026 sur une attaque de la chaîne d'approvisionnement visant Trivy.
+
+![sca et image-scan en échec](captures/17-tp3-sca-image-scan-rouges.png)
+
+#### Étape 3 · Lecture des résultats (avant)
+
+**`sca` : 6 CVE (5 HIGH, 1 CRITICAL)**
+
+| Bibliothèque | CVE | Gravité | Installée | Corrigée |
+|---|---|---|---|---|
+| pyyaml | CVE-2020-14343 | CRITICAL | 5.3.1 | 5.4 |
+| flask | CVE-2023-30861 | HIGH | 2.2.2 | 2.2.5 / 2.3.2 |
+| werkzeug | CVE-2023-25577 | HIGH | 2.2.2 | 2.2.3 |
+| werkzeug | CVE-2024-34069 | HIGH | 2.2.2 | 3.0.3 |
+| gunicorn | CVE-2024-1135 | HIGH | 20.0.4 | 22.0.0 |
+| gunicorn | CVE-2024-6827 | HIGH | 20.0.4 | 22.0.0 |
+
+![Log sca avant correction](captures/18-tp3-log-sca-avant.png)
+
+**`image-scan` : 140 CVE et 12 erreurs de configuration**
+
+- **Paquets OS (Debian 13.8) : 128 CVE.** Presque toutes concernent `linux-libc-dev`, les en-têtes du noyau Linux, qui ne servent qu'à compiler. Ils sont présents parce que `python:3.12` est l'image complète, avec ses outils de build.
+- **Bibliothèques Python : 12 CVE.** Les 6 de `sca`, plus **6 CVE sur urllib3 1.26.20** (corrigées entre 2.6.0 et 2.8.0).
+- **Configuration :** `DS-0002` (HIGH), l'image tourne en root faute de ligne `USER`. Les 11 autres erreurs portent sur `infra/main.tf` et `k8s/deployment.yaml`, présents **dans l'image** à cause du `COPY . .` sans `.dockerignore`. Ces fichiers n'ont rien à faire dans l'image de l'application ; leur contenu est traité au TP 4.
+
+**Pourquoi 6 CVE Python pour `sca` et 12 pour `image-scan` ?** Les 6 manquantes sont celles d'urllib3. `sca` lit `requirements.txt`, qui ne déclare que les dépendances **directes**. urllib3 est une dépendance **transitive**, installée par `requests` : elle n'apparaît nulle part dans le dépôt. `image-scan` analyse ce qui est réellement installé, transitives comprises. C'est la leçon de Log4Shell, observée sur le projet, et la raison pour laquelle il faut versionner un lockfile figeant toutes les dépendances. Cette limite est documentée dans `SECURITY-POLICY.md`.
+
+#### Étape 4 · `SECURITY-POLICY.md`
+
+Le modèle `SECURITY-POLICY_modele.md` n'étant pas disponible, la politique a été rédigée en reprenant les attendus du TP. Elle est cohérente avec les options réelles des jobs :
+
+- **ce qui bloque** : un tableau des six jobs avec leur seuil exact, plus la règle KEV / EPSS (bloquant quel que soit le score) et le traitement des CVE sans correctif (conséquence de `ignore-unfixed`) ;
+- **les délais** : CRITICAL 7 jours, HIGH 30 jours, MEDIUM 90 jours, LOW au fil de l'eau, KEV immédiat. Le blocage en CI empêche d'**introduire** une faille ; les délais s'appliquent aux failles **découvertes après coup** sur `main` ;
+- **les exceptions** : contenu obligatoire (identifiant, justification, responsable, ticket, expiration), format par outil (`.trivyignore`, `.gitleaksignore`, `.checkov.yaml`), validation (RSSI pour CRITICAL, référent sécurité pour HIGH) ;
+- **ce qui est interdit** : secrets dans le code, affaiblissement d'un contrôle (`continue-on-error`, seuil abaissé), exception sans date, contournement de `main`, `pull_request_target` sur du code de fork, tag `latest`, conteneur root ou `privileged` ;
+- **les limites connues**, présentées comme telles plutôt que masquées : dépendances transitives invisibles pour `sca`, MEDIUM/LOW filtrés par le pipeline, KEV/EPSS non automatisés, revue des exceptions non imposée techniquement sur un projet maintenu seul.
+
+Choix assumé sur les actions GitHub : les actions **tierces** sont épinglées par SHA (`trivy-action`) ; les actions **officielles** `actions/*` et `github/*` restent sur un tag majeur. C'est un risque accepté et écrit dans la politique, pour que celle-ci reste cohérente avec le pipeline.
+
+#### Étape 5 · Correction des dépendances
+
+| Bibliothèque | Avant | Après | CVE corrigées |
+|---|---|---|---|
+| flask | 2.2.2 | 3.1.3 | CVE-2023-30861 |
+| werkzeug | 2.2.2 | 3.1.9 | CVE-2023-25577, CVE-2024-34069 (Werkzeug 3 impose Flask 3) |
+| pyyaml | 5.3.1 | 6.0.4 | CVE-2020-14343 |
+| gunicorn | 20.0.4 | 27.0.1 | CVE-2024-1135, CVE-2024-6827 |
+| requests | 2.25.0 | 2.34.2 | aucune directe ; permet à urllib3 de passer en 2.8.0 (6 CVE corrigées) |
+
+- `pytest -q` : **7 passed**, sans modification du code. Les quelque 2 000 avertissements `DeprecationWarning` du jour 1 ont disparu : ils venaient de Werkzeug 2.2.2.
+- urllib3 n'a pas été ajoutée à `requirements.txt` : elle a été corrigée en montant `requests`, qui l'installe.
+- Effet secondaire : PyYAML 6 existe en version précompilée pour Windows, les Microsoft C++ Build Tools ne sont plus nécessaires pour installer le projet en local.
+
+![sca vert, image-scan encore rouge](captures/19-tp3-sca-vert-image-rouge.png)
+
+#### Étape 6 · Durcissement du Dockerfile
+
+| Levier | Avant | Après |
+|---|---|---|
+| Image de base | `python:3.12` (complète) | `python:3.12-slim` |
+| Build | Une seule étape | Deux étapes : les dépendances sont installées dans un venv à l'étape `build`, seul le venv est copié dans l'image finale |
+| Utilisateur | root | `USER 10001` (utilisateur `app`, UID non nul, sans shell) |
+| Contexte | `COPY . .` sans `.dockerignore` | `.dockerignore` strict (`.git`, `.venv`, `tests/`, `*.db`, `.env`, `infra/`, `k8s/`…) et copie de `app/` et `wsgi.py` uniquement |
+| Correctifs OS | Ceux de l'image de base | `apt-get upgrade` à la construction |
+
+Points de conception :
+
+- **Base de données SQLite :** l'application crée sa base au démarrage, dans le dossier courant par défaut. `/app` appartenant à root, l'utilisateur `10001` ne peut pas y écrire. La variable `NEXANOTES_DB` (déjà prévue dans `app/config.py`) redirige la base vers `/data`, un dossier qui appartient à l'utilisateur. Ce choix prépare aussi le TP 4 : avec `readOnlyRootFilesystem`, seul un volume monté sur `/data` restera inscriptible.
+- **CVE résiduelles :** après le passage à `slim`, le scan relevait encore 7 CVE HIGH sur OpenSSL et zstd, toutes au statut `fixed`. Debian avait publié les correctifs **après** la construction de l'image officielle `python:3.12-slim`. L'ajout de `apt-get update && apt-get upgrade` dans l'étape finale les applique au build. Compromis : le build devient moins reproductible (deux builds à quelques jours d'écart peuvent embarquer des versions différentes). En entreprise, l'alternative est d'épingler l'image de base par digest (`python:3.12-slim@sha256:…`) et de laisser Dependabot proposer les mises à jour.
+- **Effet du `.dockerignore` :** le contexte envoyé à Docker est tombé à 11,71 ko.
+
+Vérification locale de l'image durcie :
+
+```
+> docker run --rm -d -p 5000:5000 --name nn nexanotes:local
+> curl.exe http://localhost:5000/health
+{"status":"ok"}
+> docker exec nn id
+uid=10001(app) gid=10001(app) groups=10001(app)
+```
+
+L'application démarre et répond, et elle ne tourne plus en root.
+
+#### Étape 7 · Exception datée
+
+Toutes les CVE ayant été corrigées, `.trivyignore` ne contient **aucune exception active**. L'exception demandée pour CVE-2024-34069 est rédigée **en commentaire** :
+
+```
+# CVE-2024-34069 · Werkzeug 2.2.2 (HIGH) · Corrigée en 3.0.3, qui impose Flask 3
+# Justification : la faille touche uniquement le débogueur interactif de Werkzeug.
+#   En production, l'application est servie par gunicorn (CMD du Dockerfile) :
+#   le bloc app.run(debug=True) de wsgi.py n'est jamais exécuté, le débogueur
+#   n'est donc jamais activé. Risque résiduel faible dans notre contexte.
+# Mesure compensatoire : interdiction de debug=True hors poste de développement,
+#   vérifiée en revue de code.
+# Responsable : Rémi La Roze (référent sécurité)
+# Ticket : SEC-42 · Migration Flask 3 / Werkzeug 3 planifiée
+# Validation : référent sécurité (exception HIGH, 30 jours maximum)
+# Posée le 2026-12-08, expire le 2027-01-07 : le pipeline redevient bloquant à cette date.
+#
+# CVE-2024-34069 exp:2027-01-07
+```
+
+La date d'expiration (7 janvier, et non 31 janvier comme dans l'exemple du cours) respecte la durée maximale de 30 jours fixée par la politique pour une exception HIGH. L'exemple de `SECURITY-POLICY.md` a été aligné sur cette règle.
+
+#### Contrôles obligatoires et fusion
+
+`sca` et `image-scan` ont été ajoutés aux status checks obligatoires du ruleset `protect-main`, qui en compte désormais cinq. La PR a été fusionnée une fois tous les checks au vert.
+
+![Tous les checks au vert](captures/20-tp3-tous-checks-verts.png)
+
+![Cinq status checks obligatoires](captures/21-tp3-status-checks-obligatoires.png)
+
+![Historique des commits : du rouge au vert](captures/22-tp3-historique-commits.png)
+
+![PR : cinq checks Required](captures/23-tp3-pr-checks-required.png)
+
+![PR fusionnée](captures/24-tp3-pr-fusionnee.png)
+
 
 ## Jour 3 · DAST, SBOM et pipeline complet
 - Alertes ZAP avant / après :
