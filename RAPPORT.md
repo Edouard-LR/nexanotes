@@ -197,7 +197,7 @@ Avant cette étape, seul `build-test` était obligatoire : le bouton **Merge pul
 ## Jour 2 · Dépendances, image et IaC
 - Nombre de CVE HIGH/CRITICAL avant / après (trivy fs, trivy image) : `trivy fs` **6 → 0** ; `trivy image` **140 → 0** (128 OS + 12 Python), plus 12 erreurs de configuration → 0. Détail au [TP 3](#tp-3--dépendances-image-et-politique)
 - Exceptions déclarées (.trivyignore) et justification : aucune exception active. Exception CVE-2024-34069 (Werkzeug, débogueur jamais activé en production) rédigée en commentaire, expiration 2027-01-07. Voir [TP 3 · Étape 7](#étape-7--exception-datée)
-- Contrôles Checkov en échec avant / après, suppressions justifiées :
+- Contrôles Checkov en échec avant / après, suppressions justifiées : `infra/` **12 → 0**, `k8s/` **19 → 0** ; 4 contrôles écartés dans `.checkov.yaml`, chacun justifié avec un ticket (SEC-51 à SEC-54). Détail au [TP 4](#tp-4--scans-iac-bloquants)
 
 ### TP 3 · Dépendances, image et politique
 
@@ -340,6 +340,123 @@ La date d'expiration (7 janvier, et non 31 janvier comme dans l'exemple du cours
 ![PR : cinq checks Required](captures/23-tp3-pr-checks-required.png)
 
 ![PR fusionnée](captures/24-tp3-pr-fusionnee.png)
+
+### TP 4 · Scans IaC bloquants
+
+Branche `feat/iac`, fusionnée dans `main` une fois les six checks obligatoires au vert.
+
+#### Synthèse avant / après (Checkov 3.4.14)
+
+| Dossier | Avant | Après |
+|---|---|---|
+| `infra/` (Terraform) | **12** contrôles en échec, 9 réussis | **0** en échec, 25 réussis, 3 écartés (`.checkov.yaml`) |
+| `k8s/` (Kubernetes) | **19** contrôles en échec, 71 réussis | **0** en échec, 89 réussis, 1 écarté (`.checkov.yaml`) |
+
+Les contrôles réussis augmentent après correction, car les nouvelles ressources (clé KMS, blocage d'accès public, NetworkPolicy…) sont elles-mêmes analysées.
+
+#### Étape 1 · Checkov en local
+
+`checkov -d infra/ --compact` et `checkov -d k8s/ --framework kubernetes --compact`. Le message Windows « Association de fichier introuvable pour l'extension .py » est sans effet : Windows cherche un programme associé au script `.py` installé par pip, puis la commande s'exécute normalement avec Python.
+
+**Terraform : 12 échecs**
+
+| Ressource | Contrôle | Problème | Décision |
+|---|---|---|---|
+| Groupe de sécurité | CKV_AWS_24 | SSH (22) ouvert à `0.0.0.0/0` | Corrigé |
+| | CKV_AWS_382 | Sortie illimitée (tous ports, toutes destinations) | Corrigé |
+| | CKV_AWS_23 | Règle de sortie sans description | Corrigé |
+| | CKV2_AWS_5 | Groupe attaché à aucune ressource | Écarté (SEC-53) |
+| Bucket S3 | CKV_AWS_20 | ACL `public-read` | Corrigé |
+| | CKV2_AWS_6 | Pas de blocage de l'accès public | Corrigé |
+| | CKV_AWS_145 | Pas de chiffrement KMS | Corrigé |
+| | CKV_AWS_21 | Pas de versioning | Corrigé |
+| | CKV2_AWS_61 | Pas de cycle de vie | Corrigé |
+| | CKV_AWS_18 | Pas de journalisation des accès | Corrigé |
+| | CKV_AWS_144 | Pas de réplication inter-régions | Écarté (SEC-51) |
+| | CKV2_AWS_62 | Pas de notifications d'événements | Écarté (SEC-52) |
+
+**Kubernetes : 19 échecs, tous sur le Deployment**
+
+`privileged: true` (CKV_K8S_16), élévation de privilèges possible (CKV_K8S_20), exécution en root et UID faible (CKV_K8S_23, CKV_K8S_40), système de fichiers inscriptible (CKV_K8S_22), capacités non retirées (CKV_K8S_28, CKV_K8S_37), pas de seccomp (CKV_K8S_31), contexte de sécurité incomplet (CKV_K8S_29), jeton de compte de service monté (CKV_K8S_38), pas de requests ni de limits (CKV_K8S_10 à 13), pas de sondes (CKV_K8S_8, CKV_K8S_9), image `latest` (CKV_K8S_14) et sans digest (CKV_K8S_43), aucune NetworkPolicy (CKV2_K8S_6). Tous corrigés, sauf CKV_K8S_43, écarté (SEC-54).
+
+#### Étape 2 · Job `iac`
+
+```yaml
+iac:
+  runs-on: ubuntu-latest
+  steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - run: pip install checkov==3.4.14
+    - run: checkov -d infra/ -d k8s/ --compact --quiet
+```
+
+- La version de Checkov est **figée** : un scanner qui change de version peut ajouter des contrôles et faire échouer le pipeline sans que le code ait changé.
+- `--quiet` n'affiche que les échecs dans le log ; Checkov renvoie le code de sortie 1 dès qu'un contrôle échoue.
+- Premier run : **iac en échec**, avec les mêmes 12 + 19 échecs qu'en local. Le pipeline voit la même chose que le poste du développeur.
+
+![Job iac en échec](captures/25-tp4-iac-rouge.png)
+
+#### Étape 3 · Correction de Terraform (`infra/main.tf`)
+
+**Groupe de sécurité**
+
+- SSH limité à une variable **`admin_cidr`** (plage du VPN d'administration ; valeur par défaut `203.0.113.0/24`, plage réservée à la documentation, à remplacer).
+- Sortie limitée à **HTTPS (443)** au lieu de tous les ports.
+- Une description sur chaque règle.
+
+**Bucket S3 des exports**
+
+- ACL `public-read` **supprimée** et remplacée par un `aws_s3_bucket_public_access_block` qui bloque toute exposition publique (ACL et politiques).
+- Chiffrement **SSE-KMS** avec une clé dédiée (`aws_kms_key`, rotation automatique activée, politique de clé explicite sans principal générique).
+- **Versioning** activé : protection contre l'écrasement et la suppression accidentelle.
+- **Cycle de vie** : exports supprimés après 90 jours, anciennes versions après 30 jours, envois incomplets abandonnés après 7 jours.
+- **Journalisation des accès** vers un bucket central de logs (`var.access_logs_bucket`), géré hors de ce module. Créer ici un second bucket pour les logs aurait demandé de le sécuriser à son tour.
+
+Remarque : la sortie HTTPS reste ouverte vers `0.0.0.0/0`, ce que Checkov accepte (CKV_AWS_382 ne vise que la sortie sur tous les ports). Lors du premier scan d'image du TP 3, Trivy signalait déjà toute sortie vers `0.0.0.0/0` (AWS-0104). Comparer Checkov et `trivy config .` sur ce point est l'objet du bonus.
+
+#### Étape 4 · Durcissement du Deployment (`k8s/deployment.yaml`)
+
+| Exigence du profil restricted | Mise en œuvre |
+|---|---|
+| Pas de conteneur privilégié | `privileged: false`, `allowPrivilegeEscalation: false` |
+| Pas de root | `runAsNonRoot: true`, `runAsUser: 10001` (le même UID que le `USER` du Dockerfile) |
+| Système de fichiers immuable | `readOnlyRootFilesystem: true` |
+| Capacités minimales | `capabilities.drop: [ALL]` |
+| Filtrage des appels système | `seccompProfile: RuntimeDefault` |
+| Ressources bornées | requests 100m / 128Mi, limits 500m / 256Mi |
+| Santé de l'application | sondes `readinessProbe` et `livenessProbe` sur `/health` |
+| Image traçable | `ghcr.io/edouard-lr/nexanotes:1.0.0`, plus jamais `latest` |
+| Pas d'accès inutile à l'API Kubernetes | `automountServiceAccountToken: false` |
+
+**Lien avec le TP 3 :** avec `readOnlyRootFilesystem`, l'application ne peut plus écrire nulle part. Deux volumes `emptyDir` restent inscriptibles : `/data` (la base SQLite, grâce à `NEXANOTES_DB=/data/nexanotes.db` prévu dans le Dockerfile) et `/tmp` (utilisé par gunicorn). C'est le choix du dossier `/data` fait au TP 3 qui rend ce durcissement possible sans modifier l'application. Limite pédagogique : avec un `emptyDir` et deux réplicas, chaque pod a sa propre base, perdue au redémarrage. En production, la base serait un service externe.
+
+**NetworkPolicy** (`k8s/networkpolicy.yaml`) : trafic entrant autorisé seulement depuis le contrôleur d'ingress, sur le port 5000 ; trafic sortant limité à la résolution DNS du cluster ; tout le reste est refusé.
+
+#### Étape 5 · Contrôles écartés (`.checkov.yaml`)
+
+Une ligne par contrôle, chacune commentée avec sa justification et un ticket, conformément à `SECURITY-POLICY.md` :
+
+| Contrôle | Justification | Ticket |
+|---|---|---|
+| CKV_AWS_144 | Réplication inter-régions : le bucket ne contient que des exports régénérables depuis la base, une perte de région ne fait perdre aucune donnée | SEC-51 |
+| CKV2_AWS_62 | Notifications d'événements S3 : aucun traitement ne réagit aux dépôts ; la traçabilité est assurée par la journalisation des accès | SEC-52 |
+| CKV2_AWS_5 | Groupe de sécurité non attaché : la machine d'administration est décrite dans un autre module Terraform | SEC-53 |
+| CKV_K8S_43 | Image par digest : le digest n'est connu qu'après le build et sera injecté au déploiement ; le manifest garde un tag versionné | SEC-54 |
+
+Les contrôles écartés par `skip-check` dans le fichier de configuration n'apparaissent pas dans le compteur « Skipped » de Checkov : ils sont retirés du scan. C'est pourquoi chaque exclusion doit être tracée dans `.checkov.yaml`, relue en PR, et non cachée dans un commentaire du code.
+
+#### Étape 6 · `iac` obligatoire
+
+`iac` a été ajouté aux status checks obligatoires du ruleset `protect-main`, qui en compte désormais **six** : `build-test`, `sast`, `secrets`, `sca`, `image-scan` et `iac`.
+
+![Tous les checks au vert](captures/26-tp4-tous-checks-verts.png)
+
+![PR : six checks Required](captures/27-tp4-six-checks-required.png)
+
+![PR #7 fusionnée : iac rouge puis vert](captures/28-tp4-pr-fusionnee.png)
 
 
 ## Jour 3 · DAST, SBOM et pipeline complet
