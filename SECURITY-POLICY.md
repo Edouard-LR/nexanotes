@@ -76,8 +76,8 @@ Exemple pour Trivy :
 ```
 # CVE-2024-34069 : Werkzeug, débogueur interactif
 # Jamais activé en production (application servie par gunicorn)
-# Resp. : Rémi La Roze · Ticket : SEC-42
-CVE-2024-34069 exp:2027-01-31
+# Resp. : Rémi La Roze · Ticket : SEC-42 · Posée le 2026-12-08 (HIGH : 30 jours maximum)
+CVE-2024-34069 exp:2027-01-07
 ```
 
 ### Validation
