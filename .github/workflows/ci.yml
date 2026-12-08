@@ -32,12 +32,10 @@ jobs:
 
   sast:
     runs-on: ubuntu-latest
-    # Le job tourne dans l'image officielle Semgrep
     container: semgrep/semgrep
-    # Droits propres à ce job (ils remplacent ceux du haut du fichier)
     permissions:
       contents: read
-      security-events: write   # nécessaire pour publier le SARIF
+      security-events: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -48,7 +46,6 @@ jobs:
           --severity ERROR --error
           --sarif --output semgrep.sarif
 
-      # always() : on publie les résultats même si le scan a échoué
       - name: Publier le SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@v4
@@ -68,3 +65,42 @@ jobs:
           docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0 \
             git /repo --redact -v \
             --gitleaks-ignore-path /repo/.gitleaksignore
+
+  # SCA : vulnérabilités des dépendances déclarées (requirements*.txt)
+  sca:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Scan Trivy des dépendances
+        # Action épinglée par SHA (immuable), version en commentaire
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # Scan de l'image : paquets OS, bibliothèques, configuration et secrets
+  image-scan:
+    needs: build-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Construire l'image Docker
+        run: docker build -t nexanotes:${{ github.sha }} .
+
+      - name: Scan Trivy de l'image
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: image
+          image-ref: nexanotes:${{ github.sha }}
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
