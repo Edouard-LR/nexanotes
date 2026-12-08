@@ -3,6 +3,8 @@ kind: Deployment
 metadata:
   name: nexanotes
   namespace: nexanotes
+  labels:
+    app: nexanotes
 spec:
   replicas: 2
   selector:
@@ -13,10 +15,62 @@ spec:
       labels:
         app: nexanotes
     spec:
+      # L'application n'appelle pas l'API Kubernetes : pas de jeton monté
+      automountServiceAccountToken: false
+      # Profil restricted des Pod Security Standards, au niveau du pod
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: nexanotes
-          image: nexanotes:latest
+          # Image versionnée, jamais latest (même UID que le USER du Dockerfile)
+          image: ghcr.io/edouard-lr/nexanotes:1.0.0
+          imagePullPolicy: Always
           ports:
             - containerPort: 5000
+          env:
+            - name: NEXANOTES_DB
+              value: /data/nexanotes.db
           securityContext:
-            privileged: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          # Système de fichiers en lecture seule : seuls ces deux dossiers sont inscriptibles
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
