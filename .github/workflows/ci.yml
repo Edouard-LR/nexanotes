@@ -104,3 +104,24 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: "1"
+
+
+  # IaC : Terraform (infra/) et manifests Kubernetes (k8s/)
+  iac:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Installer Checkov
+        # Version figée : un scanner qui change de version peut changer ses résultats
+        run: pip install checkov==3.4.14
+
+      - name: Scan Checkov
+        # Code de sortie 1 si un contrôle échoue (hors exceptions de .checkov.yaml)
+        run: checkov -d infra/ -d k8s/ --compact --quiet
