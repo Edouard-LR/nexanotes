@@ -1,0 +1,15 @@
+# .checkov.yaml · Contrôles Checkov écartés (format : SECURITY-POLICY.md, section 3)
+# Un contrôle par ligne, chacun justifié et rattaché à un ticket. Revue à chaque PR.
+skip-check:
+  # Réplication inter-régions du bucket : il ne contient que des exports régénérables
+  # à la demande depuis la base. Une perte de région ne fait perdre aucune donnée. Ticket SEC-51
+  - CKV_AWS_144
+  # Notifications d'événements S3 : aucun traitement ne réagit aux dépôts d'exports.
+  # La traçabilité est assurée par la journalisation des accès (CKV_AWS_18). Ticket SEC-52
+  - CKV2_AWS_62
+  # Groupe de sécurité non attaché : l'extrait ne décrit pas la machine d'administration,
+  # gérée dans un autre module Terraform qui référence ce groupe. Ticket SEC-53
+  - CKV2_AWS_5
+  # Image par digest : le digest n'est connu qu'après le build. Il est injecté au
+  # déploiement par le pipeline de livraison ; le manifest garde un tag versionné. Ticket SEC-54
+  - CKV_K8S_43

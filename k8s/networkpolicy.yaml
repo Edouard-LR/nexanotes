@@ -1,0 +1,36 @@
+# Seuls les flux nécessaires sont autorisés : tout le reste est refusé
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nexanotes
+  namespace: nexanotes
+spec:
+  podSelector:
+    matchLabels:
+      app: nexanotes
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Trafic entrant uniquement depuis le contrôleur d'ingress, sur le port de l'appli
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 5000
+  egress:
+    # Trafic sortant limité à la résolution DNS du cluster
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
