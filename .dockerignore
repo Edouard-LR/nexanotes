@@ -1,0 +1,28 @@
+# Historique Git et CI
+.git
+.github
+
+# Environnements et caches Python
+.venv
+venv
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Tests, données locales et secrets
+tests/
+*.db
+.env
+.env.*
+
+# Fichiers sans rapport avec l'exécution de l'appli
+infra/
+k8s/
+rules/
+captures/
+*.md
+.gitleaksignore
+.trivyignore
+.checkov.yaml
+Dockerfile
+.dockerignore
