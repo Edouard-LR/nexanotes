@@ -1,0 +1,22 @@
+# .trivyignore · Exceptions Trivy (format : voir SECURITY-POLICY.md, section 3)
+#
+# Aucune exception active : toutes les CVE HIGH et CRITICAL corrigeables ont été corrigées.
+#
+# ---------------------------------------------------------------------------------------
+# Exception qui aurait été posée si la migration vers Flask 3 n'avait pas été possible
+# (exercice du TP 3, étape 7). Laissée en commentaire : Werkzeug est en 3.1.9, CVE corrigée.
+# ---------------------------------------------------------------------------------------
+#
+# CVE-2024-34069 · Werkzeug 2.2.2 (HIGH) · Corrigée en 3.0.3, qui impose Flask 3
+# Justification : la faille touche uniquement le débogueur interactif de Werkzeug.
+#   En production, l'application est servie par gunicorn (CMD du Dockerfile) :
+#   le bloc app.run(debug=True) de wsgi.py n'est jamais exécuté, le débogueur
+#   n'est donc jamais activé. Risque résiduel faible dans notre contexte.
+# Mesure compensatoire : interdiction de debug=True hors poste de développement,
+#   vérifiée en revue de code.
+# Responsable : Rémi La Roze (référent sécurité)
+# Ticket : SEC-42 · Migration Flask 3 / Werkzeug 3 planifiée
+# Validation : référent sécurité (exception HIGH, 30 jours maximum)
+# Posée le 2026-12-08, expire le 2027-01-07 : le pipeline redevient bloquant à cette date.
+#
+# CVE-2024-34069 exp:2027-01-07
