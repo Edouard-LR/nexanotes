@@ -1,6 +1,7 @@
 # RAPPORT DevSecOps · NexaNotes
 
 Nom(s) : Rémi La Roze
+
 Dépôt GitHub : https://github.com/Edouard-LR/nexanotes
 
 ## Jour 1 · Pipeline CI, SAST et secrets
