@@ -39,3 +39,14 @@ def test_search_injection_sql(client):
         r = client.get("/notes/search", query_string={"q": payload})
         assert r.status_code == 200
         assert r.get_json() == []
+
+def test_entetes_securite(client):
+    # Vérifiés sur une route existante et sur une erreur 404 (celle que ZAP analysait)
+    for url in ["/health", "/page-inexistante"]:
+        r = client.get(url)
+        assert "default-src 'none'" in r.headers["Content-Security-Policy"]
+        assert "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+        assert r.headers["X-Frame-Options"] == "DENY"
+        assert r.headers["X-Content-Type-Options"] == "nosniff"
+        assert "camera=()" in r.headers["Permissions-Policy"]
+        assert r.headers["Cache-Control"] == "no-store"
