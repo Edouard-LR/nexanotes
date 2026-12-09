@@ -6,3 +6,6 @@ __pycache__/
 *.sarif
 sbom*.json
 zap-report.*
+
+# Archive de l'image Docker exportée au TP 6 (plusieurs centaines de Mo)
+image.tar

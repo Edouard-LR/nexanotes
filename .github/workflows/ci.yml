@@ -8,15 +8,18 @@ on:
 permissions:
   contents: read
 
+# Toutes les actions sont épinglées par SHA de commit complet (immuable), version en commentaire.
+# Pour retrouver un SHA : git ls-remote https://github.com/<owner>/<action>.git refs/tags/<version>
+
 jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
           cache: pip
@@ -38,7 +41,7 @@ jobs:
       security-events: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Scan Semgrep
         run: >
@@ -48,7 +51,7 @@ jobs:
 
       - name: Publier le SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: semgrep.sarif
 
@@ -56,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (historique complet)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -71,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Scan Trivy des dépendances
         # Action épinglée par SHA (immuable), version en commentaire
@@ -90,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Construire l'image Docker
         run: docker build -t nexanotes:${{ github.sha }} .
@@ -105,16 +108,15 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
-
   # IaC : Terraform (infra/) et manifests Kubernetes (k8s/)
   iac:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -126,15 +128,13 @@ jobs:
         # Code de sortie 1 si un contrôle échoue (hors exceptions de .checkov.yaml)
         run: checkov -d infra/ -d k8s/ --compact --quiet
 
-
-
   # DAST : scan dynamique de l'application en fonctionnement (OWASP ZAP)
   dast:
     needs: image-scan
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Démarrer NexaNotes
         run: |
@@ -158,3 +158,35 @@ jobs:
         with:
           name: zap-report
           path: zap-report.html
+
+  # SBOM : inventaire de l'image (Syft, CycloneDX) et analyse (Grype)
+  sbom:
+    needs: image-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Construire et exporter l'image
+        run: |
+          docker build -t nexanotes:${{ github.sha }} .
+          docker save nexanotes:${{ github.sha }} -o image.tar
+
+      - name: Générer le SBOM (Syft, CycloneDX)
+        run: |
+          docker run --rm -v "$PWD:/work" anchore/syft:v1.38.0 \
+            docker-archive:/work/image.tar -o cyclonedx-json=/work/sbom.cdx.json
+
+      - name: Analyser le SBOM (Grype)
+        # --only-fixed : même règle que ignore-unfixed pour Trivy (SECURITY-POLICY.md)
+        run: |
+          docker run --rm -v "$PWD:/work" anchore/grype:v0.104.0 \
+            sbom:/work/sbom.cdx.json --fail-on high --only-fixed
+
+      # Le SBOM est archivé à chaque build, même si l'analyse échoue
+      - name: Publier le SBOM
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.cdx.json

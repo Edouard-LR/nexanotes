@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Version | 1.0 · 8 décembre 2026 |
+| Version | 1.1 · 9 décembre 2026 (épinglage de toutes les actions) |
 | Référent sécurité | Rémi La Roze |
 | Périmètre | Dépôt `Edouard-LR/nexanotes` : code, dépendances, image Docker, infrastructure as code |
 | Révision | À chaque évolution du pipeline, et au moins une fois par semestre |
@@ -99,8 +99,8 @@ CVE-2024-34069 exp:2027-01-07
 
 ### Actions GitHub
 
-- Les actions **tierces** sont épinglées par SHA complet de commit, version en commentaire (exemple : `aquasecurity/trivy-action@57a97c7e… # v0.35.0`). Un tag peut être déplacé vers un autre code ; un SHA est immuable.
-- Les actions **officielles** des organisations `actions/` et `github/` sont tolérées par tag de version majeure (`@v7`). C'est un risque accepté : il pourra être levé en les épinglant à leur tour, avec Dependabot pour suivre leurs mises à jour.
+- **Toutes** les actions, officielles (`actions/`, `github/`) comme tierces, sont épinglées par SHA complet de commit, version en commentaire (exemple : `aquasecurity/trivy-action@57a97c7e… # v0.35.0`). Un tag peut être déplacé vers un autre code ; un SHA est immuable. C'est ce qui a protégé les workflows épinglés lors de la compromission de Trivy en mars 2026.
+- Les mises à jour des SHA sont faites de façon contrôlée, par pull request (Dependabot à mettre en place).
 
 ## 5. Limites connues du dispositif
 
