@@ -28,6 +28,5 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-USER 10001
 EXPOSE 5000
 CMD ["gunicorn", "-b", "0.0.0.0:5000", "wsgi:app"]
