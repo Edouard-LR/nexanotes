@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: debug
+  namespace: nexanotes
+spec:
+  containers:
+    - name: debug
+      image: busybox:latest
+      command: ["sleep", "3600"]
+      securityContext:
+        privileged: true

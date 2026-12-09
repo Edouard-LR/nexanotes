@@ -70,3 +70,10 @@ def import_notes():
         )
     db.commit()
     return jsonify(imported=len(data)), 201
+
+
+@bp.get("/notes/by-title")
+def piege_sqli():
+    title = request.args.get("t", "")
+    rows = get_db().execute("SELECT * FROM notes WHERE title = '" + title + "'").fetchall()
+    return jsonify([to_dict(r) for r in rows])
