@@ -150,7 +150,7 @@ jobs:
           chmod a+w "$PWD"
           docker run --rm --network host -v "$PWD:/zap/wrk:rw" \
             ghcr.io/zaproxy/zaproxy:stable \
-            zap-baseline.py -t http://localhost:5000 -r zap-report.html -I
+            zap-baseline.py -t http://localhost:5000 -r zap-report.html -I -c rules.tsv
 
       - name: Publier le rapport ZAP
         if: always()
