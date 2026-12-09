@@ -16,8 +16,11 @@ def create_app(test_config=None):
     @app.after_request
     def ajouter_entetes_securite(response):
         """En-têtes de sécurité HTTP posés sur toutes les réponses, erreurs comprises."""
-        # API JSON : aucune ressource à charger, et aucun affichage dans un cadre
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        # API JSON : aucune ressource à charger, aucun affichage dans un cadre, aucun formulaire.
+        # base-uri et form-action n'héritent pas de default-src : il faut les fixer (ZAP 10055)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
         # Anti-clickjacking pour les navigateurs qui ignorent frame-ancestors
         response.headers["X-Frame-Options"] = "DENY"
         # Le navigateur ne devine pas le type de contenu (pas de MIME sniffing)
