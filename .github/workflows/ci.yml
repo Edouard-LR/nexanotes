@@ -12,6 +12,10 @@ permissions:
 # Pour retrouver un SHA : git ls-remote https://github.com/<owner>/<action>.git refs/tags/<version>
 
 jobs:
+  # ======================================================================
+  # Vague 1 : contrôles rapides, en parallèle, dès la pull request
+  # ======================================================================
+
   build-test:
     runs-on: ubuntu-latest
     steps:
@@ -29,9 +33,6 @@ jobs:
 
       - name: Lancer les tests
         run: pytest -q
-
-      - name: Construire l'image Docker
-        run: docker build -t nexanotes:${{ github.sha }} .
 
   sast:
     runs-on: ubuntu-latest
@@ -87,27 +88,6 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
-  # Scan de l'image : paquets OS, bibliothèques, configuration et secrets
-  image-scan:
-    needs: build-test
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Construire l'image Docker
-        run: docker build -t nexanotes:${{ github.sha }} .
-
-      - name: Scan Trivy de l'image
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
-        with:
-          scan-type: image
-          image-ref: nexanotes:${{ github.sha }}
-          scanners: vuln,misconfig,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
-
   # IaC : Terraform (infra/) et manifests Kubernetes (k8s/)
   iac:
     runs-on: ubuntu-latest
@@ -128,40 +108,13 @@ jobs:
         # Code de sortie 1 si un contrôle échoue (hors exceptions de .checkov.yaml)
         run: checkov -d infra/ -d k8s/ --compact --quiet
 
-  # DAST : scan dynamique de l'application en fonctionnement (OWASP ZAP)
-  dast:
-    needs: image-scan
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  # ======================================================================
+  # Vague 2 : l'artefact. L'image est construite une seule fois,
+  # puis scannée et inventoriée (needs : toute la vague 1)
+  # ======================================================================
 
-      - name: Démarrer NexaNotes
-        run: |
-          docker build -t nexanotes .
-          docker run -d --name nexanotes -p 5000:5000 nexanotes
-          for i in $(seq 1 30); do curl -fsS http://localhost:5000/health && break; sleep 1; done
-          # Échoue si l'appli n'a pas démarré au bout de 30 secondes
-          curl -fsS http://localhost:5000/health
-
-      - name: Baseline scan ZAP
-        run: |
-          # ZAP tourne sans root dans son conteneur : il doit pouvoir écrire son rapport ici
-          chmod a+w "$PWD"
-          docker run --rm --network host -v "$PWD:/zap/wrk:rw" \
-            ghcr.io/zaproxy/zaproxy:stable \
-            zap-baseline.py -t http://localhost:5000 -r zap-report.html -I -c rules.tsv
-
-      - name: Publier le rapport ZAP
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: zap-report
-          path: zap-report.html
-
-  # SBOM : inventaire de l'image (Syft, CycloneDX) et analyse (Grype)
-  sbom:
-    needs: image-scan
+  build-image:
+    needs: [build-test, sast, secrets, sca, iac]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -171,6 +124,44 @@ jobs:
         run: |
           docker build -t nexanotes:${{ github.sha }} .
           docker save nexanotes:${{ github.sha }} -o image.tar
+
+      # La même image (même tar) est utilisée par tous les jobs suivants
+      - name: Publier l'image en artefact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  # Scan de l'image : paquets OS, bibliothèques, configuration et secrets
+  image-scan:
+    needs: build-image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer l'image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+
+      - name: Scan Trivy de l'image
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: image
+          input: image.tar
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # SBOM : inventaire de l'image (Syft, CycloneDX) et analyse (Grype)
+  sbom:
+    needs: build-image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer l'image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
 
       - name: Générer le SBOM (Syft, CycloneDX)
         run: |
@@ -190,3 +181,71 @@ jobs:
         with:
           name: sbom
           path: sbom.cdx.json
+
+  # ======================================================================
+  # Vague 3 : recette. L'image validée est démarrée et attaquée (DAST)
+  # ======================================================================
+
+  dast:
+    needs: [image-scan, sbom]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Récupérer l'image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+
+      - name: Démarrer NexaNotes (déploiement de recette)
+        run: |
+          docker load -i image.tar
+          docker run -d --name nexanotes -p 5000:5000 nexanotes:${{ github.sha }}
+          for i in $(seq 1 30); do curl -fsS http://localhost:5000/health && break; sleep 1; done
+          # Échoue si l'appli n'a pas démarré au bout de 30 secondes
+          curl -fsS http://localhost:5000/health
+
+      - name: Baseline scan ZAP
+        run: |
+          # ZAP tourne sans root dans son conteneur : il doit pouvoir écrire son rapport ici
+          chmod a+w "$PWD"
+          docker run --rm --network host -v "$PWD:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:5000 -r zap-report.html -I -c rules.tsv
+
+      - name: Publier le rapport ZAP
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-report
+          path: zap-report.html
+
+  # ======================================================================
+  # Publication : seulement sur un push vers main, après la vague 3
+  # ======================================================================
+
+  publish:
+    needs: dast
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Seul job autorisé à écrire dans le registre de paquets
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Récupérer l'image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+
+      - name: Publier l'image dans GHCR
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}
+          docker load -i image.tar
+          docker tag nexanotes:${{ github.sha }} "$IMAGE:${{ github.sha }}"
+          # Jeton passé par l'entrée standard : il n'apparaît ni dans la commande ni dans les logs
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:${{ github.sha }}"
