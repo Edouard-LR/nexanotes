@@ -1,6 +1,7 @@
 # RAPPORT DevSecOps · NexaNotes
 
 Nom(s) : Rémi La Roze
+
 Dépôt GitHub : https://github.com/Edouard-LR/nexanotes
 
 ## Jour 1 · Pipeline CI, SAST et secrets
@@ -460,7 +461,269 @@ Les contrôles écartés par `skip-check` dans le fichier de configuration n'app
 
 
 ## Jour 3 · DAST, SBOM et pipeline complet
-- Alertes ZAP avant / après :
-- SBOM : nombre de composants, dont transitifs ; composant le plus surprenant :
-- Branche piège : quel job a arrêté chaque faille ?
-- Mini-audit : non-conformités trouvées et corrections proposées :
+- Alertes ZAP avant / après : avant, **0 FAIL et 3 WARN** (10038 CSP absente, Medium ; 10063 Permissions-Policy absente, Low ; 10049 contenu non mis en cache, Info) et 65 règles PASS. En mode bloquant avec `rules.tsv`, 10038 passe en **FAIL** et le job `dast` échoue. Après l'ajout des en-têtes de sécurité : **0 FAIL**, 66 PASS, et seule l'alerte informative 10049 reste à traiter. Détail au [TP 5](#tp-5--dast-avec-owasp-zap)
+- SBOM : nombre de composants, dont transitifs ; composant le plus surprenant : **2 818 composants** CycloneDX (dont 103 bibliothèques et 87 paquets Debian). Côté Python, **15 paquets** : 5 directs et **9 transitifs**, plus `pip` présent deux fois. Le plus surprenant : **`requests`**, embarqué avec ses 4 dépendances alors que l'application ne l'importe nulle part. Détail au [TP 6](#tp-6--sbom-et-chaîne-dapprovisionnement)
+- Branche piège : quel job a arrêté chaque faille ? injection SQL : `sast` ; secret : `secrets` ; `pyyaml==5.3.1` : `sca` ; suppression de `USER` : `image-scan` (après correction de sa configuration) ; Terraform et Kubernetes dangereux : `iac`. Détail au [TP 7](#tp-7--pipeline-complet-et-branche-piège)
+- Mini-audit : non-conformités trouvées et corrections proposées : **10 points sur 10 non conformes** dans `audit/legacy.yml`, plus 4 défauts hors grille. Corrections prioritaires : supprimer le `pull_request_target` avec checkout du code de la PR, ne plus afficher le jeton, épingler les actions par SHA. Version corrigée : `audit/legacy_corrige.yml`. Détail au [mini-audit](#mini-audit--workflow-legacyyml)
+
+### TP 5 · DAST avec OWASP ZAP
+
+Branche `feat/dast`, PR #9, fusionnée une fois les huit checks obligatoires au vert.
+
+#### Synthèse avant / après (ZAP baseline)
+
+| Étape | FAIL | WARN | PASS | Job `dast` |
+|---|---|---|---|---|
+| Mode observation (`-I`, sans `rules.tsv`) | 0 | 3 (10038, 10063, 10049) | 65 | Vert |
+| Mode bloquant (`-c rules.tsv`) | **1** (10038) | 2 | 65 | **Rouge** |
+| Après les en-têtes de sécurité | **0** | 2 (10055, 10049) | 66 | Vert |
+| Après la CSP complète (`base-uri`, `form-action`) | 0 | 10049 seule attendue | 66 | Vert |
+
+#### Étape 1 · Job `dast` en mode observation
+
+Le job démarre l'image construite dans le pipeline, attend que l'application réponde, puis lance le scan passif de ZAP (version finale ; en mode observation, la ligne ZAP n'avait pas `-c rules.tsv`) :
+
+```yaml
+- name: Démarrer l'application
+  run: |
+    docker run -d --name app -p 5000:5000 nexanotes:${{ github.sha }}
+    for i in $(seq 1 30); do curl -fsS http://localhost:5000/health && break; sleep 1; done
+    curl -fsS http://localhost:5000/health   # échec franc si l'application n'a jamais démarré
+- name: Baseline scan ZAP
+  run: |
+    chmod a+w "$PWD"   # ZAP tourne avec l'utilisateur zap (UID 1000) et doit écrire son rapport
+    docker run --rm --network host -v "$PWD:/zap/wrk" ghcr.io/zaproxy/zaproxy:stable \
+      zap-baseline.py -t http://localhost:5000 -r zap-report.html -I -c rules.tsv
+```
+
+- Le dernier `curl -fsS` hors de la boucle évite un faux vert : sans lui, la boucle se termine sans erreur même si l'application n'a jamais répondu, et ZAP scanne alors une adresse vide.
+- `-I` empêche les **WARN** de faire échouer le job, mais pas les **FAIL**. Le caractère bloquant se règle donc dans `rules.tsv`, règle par règle.
+- Le rapport HTML est publié en artefact (`zap-report`) à chaque exécution, même en cas d'échec.
+
+![Mode observation : huit checks au vert](captures/29-tp5-dast-observation-vert.png)
+
+![Artefact zap-report](captures/30-tp5-artefact-zap-report.png)
+
+#### Étape 2 · Mode bloquant
+
+Avec `rules.tsv` (fourni), trois règles passent en FAIL : 10038 (CSP absente), 10020 (anti-clickjacking) et 10021 (`X-Content-Type-Options`). Seule 10038 était détectée sur NexaNotes : le job échoue avec `FAIL-NEW: 1`.
+
+![Mode bloquant : dast rouge](captures/31-tp5-dast-bloquant-rouge.png)
+
+![Log ZAP : 10038 en FAIL](captures/32-tp5-zap-log-fail.png)
+
+#### Étape 3 · Correction : en-têtes de sécurité
+
+Un `@app.after_request` dans `app/__init__.py` pose les en-têtes sur **toutes** les réponses, pages d'erreur comprises :
+
+| En-tête | Valeur | Rôle |
+|---|---|---|
+| `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` | API JSON : aucune ressource à charger, aucun cadre, aucun formulaire |
+| `X-Frame-Options` | `DENY` | Anti-clickjacking pour les anciens navigateurs |
+| `X-Content-Type-Options` | `nosniff` | Pas de devinette du type MIME |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` | Traite l'alerte 10063 |
+| `Referrer-Policy` | `no-referrer` | Aucune fuite d'URL vers un site tiers |
+| `Cache-Control` | `no-store` | Les notes ne restent pas dans un cache |
+
+- Le premier passage a fait apparaître **10055** : `base-uri` et `form-action` n'héritent pas de `default-src`. Elles ont été ajoutées explicitement à la CSP.
+- Un test de non-régression, `test_entetes_securite`, vérifie les en-têtes sur `/health` et sur une page inexistante (404). Il échoue si on retire le hook : **8 passed**.
+
+![Après correction : FAIL-NEW 0, PASS 66](captures/33-tp5-zap-apres.png)
+
+#### Étape 4 · `dast` obligatoire
+
+`dast` ajouté au ruleset `protect-main` (huit checks obligatoires à ce stade).
+
+![PR #9 fusionnée](captures/34-tp5-pr9-fusionnee.png)
+
+#### Limite constatée
+
+Le rapport ZAP ne liste que des URL en **404** (`/`, `/robots.txt`, `/sitemap.xml`). NexaNotes est une API sans page d'accueil ni liens : le spider de la baseline ne découvre aucune route. Le scan a donc testé les en-têtes des réponses, mais pas les routes métier (`/notes`, `/notes/search`…). Le scan d'API du bonus (`zap-api-scan.py` avec une description `openapi.yaml`) corrigerait ce point en donnant à ZAP la liste des routes.
+
+### TP 6 · SBOM et chaîne d'approvisionnement
+
+Branche `feat/sbom`, PR #10.
+
+#### Étape 1 · Job `sbom` (Syft + Grype)
+
+```yaml
+- name: Générer le SBOM (Syft, CycloneDX)
+  run: docker run --rm -v "$PWD:/work" anchore/syft:v1.38.0 \
+         docker-archive:/work/image.tar -o cyclonedx-json=/work/sbom.cdx.json
+- name: Analyser le SBOM (Grype)
+  run: docker run --rm -v "$PWD:/work" anchore/grype:v0.104.0 \
+         sbom:/work/sbom.cdx.json --fail-on high --only-fixed
+```
+
+Les versions de Syft et Grype sont figées, comme Checkov au TP 4. Le SBOM est publié en artefact `sbom` (235 Ko), même si Grype échoue.
+
+#### Étape 2 · Lecture du SBOM
+
+**Combien de composants ?** 2 818 composants au format CycloneDX 1.6 : 2 701 fichiers, 103 bibliothèques, 13 applications et 1 système d'exploitation (Debian), dont **87 paquets Debian**.
+
+**Combien de dépendances transitives ?** Côté Python, 16 entrées pypi pour 15 paquets distincts :
+
+| Origine | Paquets |
+|---|---|
+| Directs (`requirements.txt`) | Flask, Werkzeug, gunicorn, PyYAML, requests |
+| Transitifs de Flask | blinker, click, itsdangerous, Jinja2, MarkupSafe |
+| Transitifs de requests | urllib3, certifi, idna, charset-normalizer |
+| Outillage | pip (deux fois : `/opt/venv` et `/usr/local`) |
+
+On a donc **9 dépendances transitives** pour 5 directes : près des deux tiers du code Python embarqué n'apparaissent pas dans `requirements.txt`.
+
+**Le composant le plus surprenant : `requests`.** Aucun fichier de l'application ne l'importe. Il apporte pourtant 4 paquets, dont `urllib3`, qui avait 6 CVE au TP 3. C'est de la surface d'attaque sans aucune utilité. Sans le SBOM, cette dépendance inutile passait inaperçue.
+
+Autres constats :
+- **`pip` est présent deux fois**, alors qu'il ne sert plus une fois l'image construite. Le retirer de l'image finale réduirait la surface d'attaque.
+- **12 exécutables Windows** (`.exe` du « Simple Launcher » de pip/setuptools) dans une image Linux : du poids mort, sans risque réel, mais visible seulement dans le SBOM.
+
+#### Étape 3 · Grype et Trivy ne disent pas la même chose
+
+Premier passage : Grype trouve **192 correspondances (95 CVE distinctes)**, dont **16 CVE High**, et fait échouer le job. Trivy, sur la même image, ne signalait rien.
+
+| | Trivy (`image-scan`) | Grype (`sbom`) |
+|---|---|---|
+| Option | `ignore-unfixed: true` | aucune au départ |
+| CVE High sans correctif | ignorées | comptées : **16**, toutes marquées « won't fix » par Debian |
+| Résultat | Vert | Rouge |
+
+La différence ne vient pas des bases de vulnérabilités mais de la politique : `SECURITY-POLICY.md` ne bloque que ce qui peut être corrigé. **Correction : `--only-fixed`** sur Grype, pour appliquer la même règle aux deux outils. Les seuls correctifs disponibles restants touchent `pip` (6 avis GHSA, Medium et Low) et le binaire Python (corrigé seulement en 3.13 et plus), sous le seuil High, avec des scores EPSS tous faibles.
+
+#### Étape 4 · Épinglage de toutes les actions par SHA
+
+Toutes les actions du workflow sont épinglées par **SHA de commit complet**, avec la version en commentaire :
+
+| Action | Version |
+|---|---|
+| `actions/checkout` | v7.0.1 |
+| `actions/setup-python` | v6.3.0 |
+| `actions/upload-artifact` | v7.0.2 |
+| `actions/download-artifact` | v8.0.2 |
+| `github/codeql-action/upload-sarif` | v4.39.6 |
+| `aquasecurity/trivy-action` | v0.35.0 |
+
+Un tag (`@v7`, `@master`) peut être déplacé par le mainteneur ou par un attaquant qui a compromis le dépôt de l'action ; un SHA est immuable. `SECURITY-POLICY.md` passe en version 1.1 : les mises à jour d'actions passent par une PR relue (Dependabot à mettre en place). Les images Docker des outils restent épinglées par tag de version, ce qui est une limite (voir plus bas).
+
+`sbom` ajouté au ruleset : **neuf checks obligatoires**.
+
+![Neuf checks au vert](captures/35-tp6-neuf-checks-verts.png)
+
+![PR #10 fusionnée](captures/36-tp6-pr10-fusionnee.png)
+
+### TP 7 · Pipeline complet et branche piège
+
+#### Étape 1 · Pipeline en vagues (PR #11)
+
+| Vague | Jobs | Déclenchement |
+|---|---|---|
+| 1 · Contrôles rapides | `build-test`, `sast`, `secrets`, `sca`, `iac` | En parallèle, dès la PR |
+| 2 · Image | `build-image`, puis `image-scan` et `sbom` en parallèle | Si toute la vague 1 est verte |
+| 3 · Dynamique | `dast` | Si l'image est validée par `image-scan` et `sbom` |
+| Publication | `publish` vers GHCR | Seulement sur un push vers `main`, si `dast` est vert |
+
+- L'image est construite **une seule fois** (`build-image`), sauvegardée en `image.tar` et transmise aux jobs suivants par artefact (conservé 1 jour). Les scanners analysent donc exactement l'image qui sera publiée.
+- `publish` est le **seul** job avec `packages: write` ; le reste du workflow garde `contents: read`.
+- Connexion à GHCR avec `--password-stdin` : le jeton n'apparaît jamais dans la ligne de commande ni dans les logs.
+- L'image est taguée avec le SHA du commit (`ghcr.io/edouard-lr/nexanotes:<sha>`), jamais `latest`.
+- `publish` n'est **pas** un check obligatoire : il est toujours « skipped » sur une PR, il bloquerait donc toutes les fusions.
+
+![Checks de la PR #11 : publish ignoré](captures/37-tp7-checks-vagues.png)
+
+![PR #11 fusionnée](captures/38-tp7-pr11-fusionnee.png)
+
+**Exécution sur `main` (run #41) : succès en 4 min 42 s**, image publiée.
+
+![Graphe du pipeline sur main](captures/39-tp7-graphe-main.png)
+
+| Job | Durée |
+|---|---|
+| `build-test` / `sast` / `secrets` / `sca` / `iac` | 13 s / 51 s / 15 s / 16 s / 35 s |
+| `build-image` | 25 s |
+| `image-scan` / `sbom` | 25 s / 1 min 57 s |
+| `dast` | 1 min 05 s |
+| `publish` | 12 s |
+
+Le chemin critique est `sast` (51 s), `build-image`, `sbom` (le plus long, à cause du téléchargement de la base de Grype), `dast`, puis `publish`. Trois artefacts produits : `image` (59,2 Mo), `sbom` (235 Ko), `zap-report` (13,3 Ko).
+
+![Package nexanotes publié sur GHCR](captures/40-tp7-package-ghcr.png)
+
+#### Étape 2 · Branche piège (PR #12)
+
+`piege.py` injecte six failles d'un coup :
+
+| Faille | Job qui l'arrête | Preuve |
+|---|---|---|
+| 1. Route `/notes/by-title` avec injection SQL | `sast` | Semgrep `tainted-sql-string`, annotation dans la PR |
+| 2. Clé `PAPERVAULT_API_KEY` en dur dans `app/partner.py` | `secrets` | Gitleaks |
+| 3. `pyyaml==5.3.1` | `sca` | Trivy, CVE critique |
+| 4. Suppression de `USER` dans le Dockerfile | `image-scan` | Trivy DS-0002 (après correction, voir étape 3) |
+| 5. `infra/debug.tf` : SSH ouvert à `0.0.0.0/0` | `iac` | Checkov CKV_AWS_24 |
+| 6. `k8s/debug-pod.yaml` privilégié | `iac` | Checkov CKV_K8S_16 |
+
+Résultat : `sast`, `secrets`, `sca` et `iac` rouges ; `build-image`, `image-scan`, `sbom`, `dast` et `publish` **ignorés** ; fusion impossible.
+
+![PR #12 : quatre jobs rouges](captures/41-tp7-piege-checks-rouges.png)
+
+![PR #12 : vague 2 ignorée](captures/42-tp7-piege-vague2-ignoree.png)
+
+![Annotation Semgrep sur l'injection SQL](captures/43-tp7-piege-sqli.png)
+
+**Effet de masquage des vagues.** Comme la vague 1 échoue, la vague 2 ne tourne pas : cette PR ne prouve rien sur la faille 4. Pour la tester, il a fallu une seconde branche, `piege-image` (PR #13), avec **uniquement** la suppression de `USER`.
+
+#### Étape 3 · Faille découverte : l'image root passait (PR #13 et #14)
+
+Sur la PR #13, **tous les checks étaient verts** et la fusion était possible : l'image tournait en root sans aucune alerte.
+
+![PR #13 : tout est vert malgré l'image root](captures/44-tp7-piege-image-vert.png)
+
+**Cause :** en `scan-type: image`, Trivy analyse par défaut les fichiers de l'image, pas sa configuration. Au TP 3, DS-0002 était détecté parce que le `Dockerfile` était copié dans l'image ; depuis que `.dockerignore` l'exclut (à juste titre), le contrôle avait disparu **sans aucun message**. Le durcissement du TP 3 avait ainsi désactivé l'un de nos propres contrôles.
+
+**Correction (PR #14) :** variable `TRIVY_IMAGE_CONFIG_SCANNERS: misconfig` sur le job `image-scan`, qui fait analyser la configuration de l'image elle-même (utilisateur, ports, commandes). Le log l'indique : `Container image config scanners scanners=[misconfig]`, cible `image.tar (dockerfile)`.
+
+Après correction, la PR #13 mise à jour échoue sur `image-scan` avec **DS-0002 (HIGH)**, et `dast` et `publish` sont ignorés.
+
+![PR #13 : image-scan rouge (DS-0002)](captures/45-tp7-piege-image-rouge.png)
+
+![PR #14 fusionnée](captures/46-tp7-pr14-fusionnee.png)
+
+Les PR #12 et #13 ont été fermées sans fusion et les branches supprimées. Autre effet de bord : `secrets` scanne tout l'historique (`fetch-depth: 0`), donc **toutes les branches** du dépôt. Tant que la branche `piege` existait, son secret faisait échouer les autres PR. Sa suppression (`git push origin --delete piege`) a réglé le problème.
+
+![Historique des runs Actions](captures/47-tp7-actions-liste.png)
+
+### Mini-audit · Workflow `legacy.yml`
+
+Fichiers : `audit/legacy.yml` (fourni) et `audit/legacy_corrige.yml` (bonus, chaque correction annotée de [1] à [10]).
+
+#### Grille d'audit
+
+| # | Point de contrôle | Constat dans `legacy.yml` | Conforme | Correction |
+|---|---|---|---|---|
+| 1 | Permissions minimales | `permissions: write-all` | Non | `contents: read` global ; `packages: write` seulement sur le job de publication |
+| 2 | Actions épinglées | `actions/checkout@master`, `gitleaks-action@master` | Non | Épinglage par SHA complet, version en commentaire |
+| 3 | Secrets protégés | `echo "token=${{ secrets.REGISTRY_TOKEN }}"` (ligne 12) | Non | Supprimer la ligne ; jeton passé par `env:` puis `--password-stdin` |
+| 4 | Déclencheur sûr | `pull_request_target` + checkout de `head.sha` : le code d'un fork s'exécute avec les secrets et un jeton en écriture (« pwn request ») | Non | `pull_request` pour les contrôles ; publication sur `push` vers `main` uniquement |
+| 5 | Scan de secrets complet | Gitleaks après un checkout superficiel (profondeur 1) | Non | `fetch-depth: 0` pour analyser tout l'historique |
+| 6 | SAST bloquant | `semgrep --config auto` sans `--error`, versions non figées | Non | Règles explicites (`p/python` + règles maison), `--error`, version figée |
+| 7 | Dépendances et image analysées | Aucun SCA, aucun scan d'image | Non | Trivy `fs` et Trivy `image` bloquants sur CRITICAL et HIGH |
+| 8 | IaC analysée | Aucun scan IaC | Non (ou N/A si le dépôt n'a pas d'IaC) | Checkov figé sur les dossiers concernés |
+| 9 | Tests dynamiques | Aucun DAST | Non | ZAP baseline sur l'image démarrée, avant publication |
+| 10 | Pas de contournement des contrôles | `continue-on-error: true` sur Semgrep | Non | Supprimé : un contrôle qui ne bloque jamais ne contrôle rien |
+
+Défauts hors grille : un job unique sans `needs` (la publication ne dépend d'aucun contrôle), un tag `latest` non traçable, aucun SBOM, et une image poussée depuis n'importe quelle PR.
+
+#### Trois corrections prioritaires
+
+1. **Le `pull_request_target` avec checkout du code de la PR (point 4).** C'est la faille la plus grave : n'importe qui peut ouvrir une PR depuis un fork, modifier le `Dockerfile` ou un test, et exécuter son code avec `write-all` et `REGISTRY_TOKEN`. Correction : `pull_request`, sans secret, pour tous les contrôles.
+2. **L'affichage du jeton (point 3).** GitHub masque les secrets dans les logs, mais une simple transformation (encodage, découpage) contourne ce masquage, et la ligne n'a aucune utilité. Correction : suppression, et rotation du jeton par précaution.
+3. **Les actions sur `@master` (point 2).** Une compromission du dépôt de l'action s'exécuterait aussitôt dans notre pipeline, avec nos secrets. Correction : épinglage par SHA, mises à jour par PR.
+
+Si une seule barrière devait être ajoutée : **un scan d'image bloquant avant le `docker push`**. Aujourd'hui, rien n'empêche de publier une image vulnérable, et c'est elle qui part en production.
+
+### Limites et suites
+
+- **Couverture du DAST :** la baseline ne voit que des 404 (voir TP 5). Prochaine étape : `zap-api-scan.py` avec `openapi.yaml`.
+- **Images d'outils épinglées par tag :** Semgrep, Gitleaks, Syft, Grype et ZAP (`:stable`) sont appelés par tag Docker, modifiable. Il faudrait les épingler par digest `sha256`, comme les actions.
+- **Avertissements Node.js 20 :** `trivy-action` utilise en interne `actions/cache` sur Node.js 20, désormais forcé en Node.js 24 par GitHub. Sans effet aujourd'hui ; à suivre lors de la prochaine mise à jour de `trivy-action`.
+- **Dépendance inutile :** retirer `requests` de `requirements.txt` et `pip` de l'image finale (constats du SBOM).
+- **Contrôles qui disparaissent en silence :** l'épisode de DS-0002 montre qu'un changement légitime (le `.dockerignore`) peut désactiver un contrôle sans erreur. La branche piège est utile à rejouer après chaque modification importante du pipeline, en testant **chaque vague séparément** pour éviter l'effet de masquage.

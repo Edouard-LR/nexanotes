@@ -1,0 +1,133 @@
+# Workflow de release de l'équipe Corp Apps, corrigé après le mini-audit (grille en 10 points)
+name: release
+
+# [4] Plus de pull_request_target : le code d'une PR (fork compris) ne s'exécute
+#     jamais avec les secrets et un jeton en écriture.
+#     Les PR sont contrôlées sans secrets ; la publication n'a lieu que sur main.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# [1] Moindre privilège : lecture seule par défaut (au lieu de write-all)
+permissions:
+  contents: read
+
+# [2] Toutes les actions sont épinglées par SHA complet (au lieu de @master)
+
+jobs:
+  # ---- Vague 1 : contrôles rapides, en parallèle -------------------------
+  sast:
+    runs-on: ubuntu-latest
+    container: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # [6] Jeu de règles explicite et seuil bloquant
+      # [10] Plus de continue-on-error : un finding ERROR fait échouer le job
+      - run: semgrep scan --config p/default --severity ERROR --error
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      # [5] Historique complet : un secret supprimé reste dans les anciens commits
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0 \
+            git /repo --redact -v
+
+  # [7] SCA sur les dépendances déclarées
+  sca:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # [8] Scan IaC (à retirer si le dépôt ne contient aucun fichier d'infrastructure)
+  iac:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: pip install checkov==3.4.14
+      - run: checkov -d . --compact --quiet
+
+  # ---- Vague 2 : l'image, construite une fois puis scannée ----------------
+  build-image:
+    needs: [sast, secrets, sca, iac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Tag par SHA de commit (traçable) au lieu de latest
+      - run: |
+          docker build -t corp/app:${{ github.sha }} .
+          docker save corp/app:${{ github.sha }} -o image.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  # [7] Scan de l'image avant toute publication
+  image-scan:
+    needs: build-image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          scan-type: image
+          input: image.tar
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # ---- Vague 3 : recette -------------------------------------------------
+  # [9] DAST sur l'application démarrée
+  dast:
+    needs: image-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - run: |
+          docker load -i image.tar
+          docker run -d --name app -p 8080:8080 corp/app:${{ github.sha }}
+          sleep 10
+          chmod a+w "$PWD"
+          docker run --rm --network host -v "$PWD:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:8080 -r zap-report.html
+
+  # ---- Publication : seulement sur main, après toutes les gates ------------
+  publish:
+    needs: dast
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Seul job à recevoir le secret du registre
+    environment: production
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      # [3] Le jeton n'est jamais affiché : variable d'environnement + entrée standard
+      - env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          docker load -i image.tar
+          echo "$REGISTRY_TOKEN" | docker login -u "$REGISTRY_USER" --password-stdin
+          docker push corp/app:${{ github.sha }}
